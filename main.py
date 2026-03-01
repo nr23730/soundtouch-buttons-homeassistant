@@ -1,6 +1,9 @@
-from stream_server import app
+from stream_server import app, start_gabbo_thread
 
 if __name__ == "__main__":
+
+    start_gabbo_thread()
+
     print("MP3 Stream Server startet...")
     print("Streams verfügbar unter:")
     for i in range(1, 7):

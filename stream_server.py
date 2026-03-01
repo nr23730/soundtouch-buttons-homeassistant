@@ -1,7 +1,10 @@
 import threading
-import struct
 import os
+import time
+import asyncio
+import xml.etree.ElementTree as ET
 import requests
+import websockets
 from flask import Flask, Response, request
 
 app = Flask(__name__)
@@ -15,25 +18,88 @@ STREAM_IDS = list(range(1, NUM_STREAMS + 1))
 HA_URL = os.environ["HA_URL"]
 HA_TOKEN = os.environ["HA_TOKEN"]
 HA_ENTITY_PREFIX = os.environ["HA_ENTITY_PREFIX"]
+HA_SOUNDTOUCH_ENTITY = os.environ["HA_SOUNDTOUCH_ENTITY"]
+SOUNDTOUCH_API = os.environ["SOUNDTOUCH_API"]
 
 HEADERS = {
     "Authorization": f"Bearer {HA_TOKEN}",
     "Content-Type": "application/json"
 }
 
-def on_stream_activated(stream_id: int, client_ip: str):
-    """Wird aufgerufen, wenn ein Client einen Stream öffnet."""
-    entity_id = f"{HA_ENTITY_PREFIX}{stream_id}"
+def ha_pause(entity_id: str):
+    response = requests.post(
+        f"{HA_URL}/api/services/media_player/media_pause",
+        headers=HEADERS,
+        json={"entity_id": entity_id}
+    )
+    if response.status_code == 200:
+        print(f"✔ '{entity_id}' pausiert.")
+    else:
+        print(f"✘ Fehler {response.status_code}: {response.text}")
+
+def ha_trigger_scene(entity_id: str):
     response = requests.post(
         f"{HA_URL}/api/services/scene/turn_on",
         headers=HEADERS,
         json={"entity_id": entity_id}
     )
-
     if response.status_code == 200:
-        print(f"✔ Szene '{entity_id}' wurde ausgelöst.")
+        print(f"✔ Szene '{entity_id}' ausgelöst.")
     else:
         print(f"✘ Fehler {response.status_code}: {response.text}")
+
+def handle_gabbo_message(message: str):
+    try:
+        root = ET.fromstring(message)
+
+        now_playing = root.find(".//nowPlaying")
+        source = now_playing.get("source") if now_playing is not None else None
+
+        play_status_el = now_playing.find("playStatus") if now_playing is not None else None
+        play_status = play_status_el.text if play_status_el is not None else source
+
+        print(f"[GABBO] playStatus={play_status}")
+
+        if play_status in ("PAUSE_STATE", "STANDBY"):
+            print("[GABBO] → pausieren")
+            ha_pause(HA_SOUNDTOUCH_ENTITY)
+
+    except ET.ParseError as e:
+        print(f"[GABBO] XML-Fehler: {e} | Nachricht: {message[:100]}")
+
+
+async def gabbo_listener():
+    uri = f"ws://{SOUNDTOUCH_API}/"
+    print(f"[GABBO] Verbinde mit {uri} ...")
+
+    while True:  # Automatisch neu verbinden bei Verbindungsabbruch
+        try:
+            async with websockets.connect(uri, subprotocols=["gabbo"]) as ws:
+                print(f"[GABBO] ✔ Verbunden. Protokoll: {ws.subprotocol}")
+                async for message in ws:
+                    handle_gabbo_message(message)
+
+        except (websockets.exceptions.ConnectionClosed,
+                OSError) as e:
+            print(f"[GABBO] Verbindung verloren: {e} — Neuverbindung in 5s...")
+            await asyncio.sleep(5)
+
+
+def start_gabbo_thread():
+    """Startet den Gabbo Listener in einem eigenen Daemon-Thread."""
+    def run():
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        loop.run_until_complete(gabbo_listener())
+
+    thread = threading.Thread(target=run, daemon=True, name="gabbo-listener")
+    thread.start()
+    print("[GABBO] Listener-Thread gestartet.")
+
+def on_stream_activated(stream_id: int, client_ip: str):
+    """Wird aufgerufen, wenn ein Client einen Stream öffnet."""
+    entity_id = f"{HA_ENTITY_PREFIX}{stream_id}"
+    ha_trigger_scene(entity_id)
 
 def generate_silent_mp3(stream_id: int, client_id: str):
     """
